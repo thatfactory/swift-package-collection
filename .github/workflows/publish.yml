@@ -38,9 +38,14 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, macOS]
     outputs:
       no_changes: ${{ steps.detect.outputs.no_changes }}
+      candidate_branch: ${{ steps.candidate.outputs.branch }}
+      candidate_sha: ${{ steps.metadata-commit.outputs.commit }}
+      generator_sha: ${{ steps.generator.outputs.sha }}
+      unsigned_artifact_id: ${{ steps.unsigned.outputs.artifact-id }}
 
     steps:
       - name: Checkout repo
@@ -52,9 +57,11 @@ jobs:
           fetch-depth: 0
 
       - name: Clone Swift Package Collection Generator (5.10)
+        id: generator
         run: |
           set -euo pipefail
           git clone --branch 5.10 --depth 1 https://github.com/swiftlang/swift-package-collection-generator.git
+          echo "sha=$(git -C swift-package-collection-generator rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Prepare previous collection for diff
         run: |
@@ -291,51 +298,6 @@ jobs:
             packages.json
             CHANGELOG.md
 
-      - name: Validate and promote exact publication candidate
-        if: env.NO_CHANGES != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PUBLISH_TOKEN: ${{ steps.app-token.outputs.token }}
-          CANDIDATE_BRANCH: ${{ steps.candidate.outputs.branch }}
-          CANDIDATE_SHA: ${{ steps.metadata-commit.outputs.commit }}
-        run: |
-          python3 Scripts/promote_collection_candidate.py \
-            --branch "$CANDIDATE_BRANCH" --base "$GITHUB_SHA" --candidate "$CANDIDATE_SHA"
-
-      - name: Sign collection.json
-        if: env.NO_CHANGES != 'true'
-        env:
-          SIGNING_KEY: ${{ secrets.PACKAGE_COLLECTION_SIGNING_KEY }}
-          SIGNING_CERT: ${{ secrets.PACKAGE_COLLECTION_SIGNING_CERT }}
-          SIGNING_INTERMEDIATE: ${{ secrets.PACKAGE_COLLECTION_CA_INTERMEDIATE }}
-          SIGNING_ROOT: ${{ secrets.PACKAGE_COLLECTION_CA_ROOT }}
-        run: |
-          set -euo pipefail
-          umask 077
-          SIGNING_DIR=$(mktemp -d)
-          trap 'rm -rf "$SIGNING_DIR"' EXIT
-
-          printf '%s' "$SIGNING_KEY" | base64 --decode > "$SIGNING_DIR/private-key.pem"
-          printf '%s' "$SIGNING_CERT" | base64 --decode > "$SIGNING_DIR/signing-cert.cer"
-          printf '%s' "$SIGNING_INTERMEDIATE" | base64 --decode > "$SIGNING_DIR/intermediate.cer"
-          printf '%s' "$SIGNING_ROOT" | base64 --decode > "$SIGNING_DIR/root.cer"
-          python3 Scripts/validate_signing.py "$SIGNING_DIR"
-
-          # Pass the actual DER chain in leaf -> intermediate -> root order.
-          (
-            cd swift-package-collection-generator
-            swift run -c release package-collection-sign \
-              ../public/collection.json \
-              ../public/collection.signed.json \
-              "$SIGNING_DIR/private-key.pem" \
-              "$SIGNING_DIR/signing-cert.cer" \
-              "$SIGNING_DIR/intermediate.cer" \
-              "$SIGNING_DIR/root.cer"
-          )
-          python3 Scripts/validate_signing.py "$SIGNING_DIR" \
-            --collection public/collection.signed.json
-          mv public/collection.signed.json public/collection.json
-
       - name: Copy extra files for the site
         if: env.NO_CHANGES != 'true'
         run: |
@@ -380,12 +342,14 @@ jobs:
           }
           EOF
 
-      - name: Upload Pages artifact
+      - name: Stage unsigned site for this publication
         if: env.NO_CHANGES != 'true'
-        uses: actions/upload-pages-artifact@v5
+        id: unsigned
+        uses: actions/upload-artifact@v7
         with:
+          name: unsigned-collection-${{ github.run_id }}-${{ github.run_attempt }}
           path: ./public
-          name: github-pages
+          if-no-files-found: error
 
       - name: Cleanup git auth rewrite
         if: always()
@@ -393,9 +357,126 @@ jobs:
           set -euo pipefail
           git config --global --unset-all url."https://x-access-token:${{ secrets.PACKAGE_COLLECTION_TOKEN }}@github.com/".insteadOf || true
 
-  deploy:
-    if: github.ref == 'refs/heads/main' && needs.build.outputs.no_changes != 'true'
+  wait-for-candidate:
     needs: build
+    if: needs.build.outputs.no_changes == 'false'
+    # Candidate validation uses the only self-hosted Mac. Leave it available while polling.
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Wait for the candidate policy check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_BRANCH: ${{ needs.build.outputs.candidate_branch }}
+          CANDIDATE_SHA: ${{ needs.build.outputs.candidate_sha }}
+        run: |
+          python3 Scripts/promote_collection_candidate.py --wait-only \
+            --branch "$CANDIDATE_BRANCH" --base "$GITHUB_SHA" --candidate "$CANDIDATE_SHA"
+
+  finalize:
+    needs: [build, wait-for-candidate]
+    runs-on: [self-hosted, macOS]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the build supplied an immutable artifact and generator commit
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.unsigned_artifact_id }}
+          GENERATOR_SHA: ${{ needs.build.outputs.generator_sha }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$GENERATOR_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Restore unsigned site
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.unsigned_artifact_id }}
+          path: ./public
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Verify the staged collection is present
+        run: test -s public/collection.json
+
+      - name: Checkout the generator used for this artifact
+        uses: actions/checkout@v6
+        with:
+          repository: swiftlang/swift-package-collection-generator
+          ref: ${{ needs.build.outputs.generator_sha }}
+          path: swift-package-collection-generator
+          persist-credentials: false
+
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: swift-package-collection
+
+      - name: Recheck and promote exact publication candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_TOKEN: ${{ steps.app-token.outputs.token }}
+          CANDIDATE_BRANCH: ${{ needs.build.outputs.candidate_branch }}
+          CANDIDATE_SHA: ${{ needs.build.outputs.candidate_sha }}
+        run: |
+          python3 Scripts/promote_collection_candidate.py \
+            --branch "$CANDIDATE_BRANCH" --base "$GITHUB_SHA" --candidate "$CANDIDATE_SHA"
+
+      - name: Sign collection.json
+        env:
+          SIGNING_KEY: ${{ secrets.PACKAGE_COLLECTION_SIGNING_KEY }}
+          SIGNING_CERT: ${{ secrets.PACKAGE_COLLECTION_SIGNING_CERT }}
+          SIGNING_INTERMEDIATE: ${{ secrets.PACKAGE_COLLECTION_CA_INTERMEDIATE }}
+          SIGNING_ROOT: ${{ secrets.PACKAGE_COLLECTION_CA_ROOT }}
+        run: |
+          set -euo pipefail
+          export PATH="$(brew --prefix openssl)/bin:$PATH"
+          umask 077
+          SIGNING_DIR=$(mktemp -d)
+          trap 'rm -rf "$SIGNING_DIR"' EXIT
+
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$SIGNING_DIR/private-key.pem"
+          printf '%s' "$SIGNING_CERT" | base64 --decode > "$SIGNING_DIR/signing-cert.cer"
+          printf '%s' "$SIGNING_INTERMEDIATE" | base64 --decode > "$SIGNING_DIR/intermediate.cer"
+          printf '%s' "$SIGNING_ROOT" | base64 --decode > "$SIGNING_DIR/root.cer"
+          python3 Scripts/validate_signing.py "$SIGNING_DIR"
+
+          # Pass the actual DER chain in leaf -> intermediate -> root order.
+          (
+            cd swift-package-collection-generator
+            swift run -c release package-collection-sign \
+              ../public/collection.json \
+              ../public/collection.signed.json \
+              "$SIGNING_DIR/private-key.pem" \
+              "$SIGNING_DIR/signing-cert.cer" \
+              "$SIGNING_DIR/intermediate.cer" \
+              "$SIGNING_DIR/root.cer"
+          )
+          python3 Scripts/validate_signing.py "$SIGNING_DIR" \
+            --collection public/collection.signed.json
+          mv public/collection.signed.json public/collection.json
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./public
+          name: github-pages
+
+  deploy:
+    needs: finalize
     runs-on: [self-hosted, macOS]
     environment:
       name: github-pages

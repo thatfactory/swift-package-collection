@@ -62,7 +62,7 @@ class FakeGitHub:
 class PublicationCandidateTests(unittest.TestCase):
     def promote(self, api):
         # No live API, signing credentials, or real sleeps in these boundary tests.
-        publication.promote(api, BRANCH, BASE, CANDIDATE, timeout=0, sleep=lambda _: None)
+        publication.promote(api, BRANCH, BASE, CANDIDATE)
 
     def rejects(self, api):
         with self.assertRaises(RuntimeError):
@@ -75,6 +75,20 @@ class PublicationCandidateTests(unittest.TestCase):
         self.assertEqual(api.writes, [
             ("git/refs/heads/main", "PATCH", {"sha": CANDIDATE, "force": False}),
             (f"git/refs/heads/{BRANCH}", "DELETE", None)])
+
+    def test_waiter_observes_candidate_without_writing_refs(self):
+        api = FakeGitHub()
+        run = api.runs["workflow_runs"][0]
+        run["status"] = "in_progress"
+        publication.wait_for_policy(api, BRANCH, BASE, CANDIDATE,
+                                    sleep=lambda _: run.update(status="completed"))
+        self.assertEqual(api.writes, [])
+
+    def test_promotion_rechecks_a_previously_valid_candidate(self):
+        api = FakeGitHub()
+        publication.wait_for_policy(api, BRANCH, BASE, CANDIDATE)
+        api.runs["workflow_runs"][0]["status"] = "in_progress"
+        self.rejects(api)
 
     def test_changed_publication_identities_are_rejected(self):
         for key in ("change_main", "change_branch"):

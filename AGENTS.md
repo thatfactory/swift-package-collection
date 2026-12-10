@@ -6,6 +6,8 @@ Read [README](README.md), the collection schema, and the affected publication or
 
 Runner labels: `self-hosted`, `macOS`. Trusted repository branch pushes publish the checks for each PR head. Review external contributions before placing the exact changes on a maintainer-controlled branch. Keep approval required for all external contributors and do not approve fork workflows on the persistent runner.
 
+The publication workflow stages the unsigned site as an immutable artifact. A read-only GitHub-hosted Ubuntu job waits for candidate CI while the Mac is available to run it. The Mac restores that artifact, rechecks the signed metadata commit and refs, promotes it, signs the collection, and deploys to Pages.
+
 ## Implementation flow
 
 1. Read the applicable repository instructions and inspect the working tree. Make a focused change, review the diff, and run the relevant local checks.
