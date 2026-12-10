@@ -2,6 +2,10 @@
 
 Read [README](README.md), the collection schema, and the affected publication or validation workflow. Preserve existing package metadata, signing and validation boundaries, documentation links, and generated-file ownership. Update generated content through its owning procedure. Validate changed data and scripts without publishing a collection or release unless the current task authorizes it.
 
+## CI runner
+
+Runner labels: `self-hosted`, `macOS`. Trusted repository branch pushes publish the checks for each PR head. Review external contributions before placing the exact changes on a maintainer-controlled branch. Keep approval required for all external contributors and do not approve fork workflows on the persistent runner.
+
 ## Implementation flow
 
 1. Read the applicable repository instructions and inspect the working tree. Make a focused change, review the diff, and run the relevant local checks.

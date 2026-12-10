@@ -396,7 +396,7 @@ jobs:
   deploy:
     if: github.ref == 'refs/heads/main' && needs.build.outputs.no_changes != 'true'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS]
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
