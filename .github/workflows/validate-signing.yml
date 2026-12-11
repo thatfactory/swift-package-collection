@@ -9,8 +9,12 @@ permissions:
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Test signing safeguards without production credentials
-        run: python3 -m unittest discover -s Tests -v
+        run: |
+          export PATH="$(brew --prefix openssl)/bin:$PATH"
+          python3 -m unittest discover -s Tests -v

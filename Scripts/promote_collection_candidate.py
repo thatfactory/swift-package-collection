@@ -75,7 +75,7 @@ def validate_refs(api, branch, base, candidate):
             "Main changed; regenerate the publication candidate.")
 
 
-def promote(api, branch, base, candidate, timeout=600, clock=time.monotonic, sleep=time.sleep):
+def wait_for_policy(api, branch, base, candidate, timeout=3600, clock=time.monotonic, sleep=time.sleep):
     require(re.fullmatch(r"collection-publish/\d+-\d+", branch), "Invalid candidate branch.")
     require(all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, candidate)), "Invalid commit identity.")
     validate_refs(api, branch, base, candidate)
@@ -92,6 +92,11 @@ def promote(api, branch, base, candidate, timeout=600, clock=time.monotonic, sle
         require(clock() < deadline, "Candidate policy check timed out; main was not advanced.")
         sleep(15)
     validate_refs(api, branch, base, candidate)
+
+
+def promote(api, branch, base, candidate):
+    # The independent coordinator already waited. Recheck once before advancing main.
+    wait_for_policy(api, branch, base, candidate, timeout=0)
     result = api.request("git/refs/heads/main", "PATCH", {"sha": candidate, "force": False}, write=True)
     require(result["object"]["sha"] == candidate, "Main promotion returned an unexpected commit.")
     # Never delete a branch that another actor changed while publication ran.
@@ -104,9 +109,11 @@ if __name__ == "__main__":
     parser.add_argument("--branch", required=True)
     parser.add_argument("--base", required=True)
     parser.add_argument("--candidate", required=True)
+    parser.add_argument("--wait-only", action="store_true", help="Wait for exact candidate CI without writing refs.")
     args = parser.parse_args()
     try:
-        promote(GitHub(), args.branch, args.base, args.candidate)
+        operation = wait_for_policy if args.wait_only else promote
+        operation(GitHub(), args.branch, args.base, args.candidate)
     except (KeyError, RuntimeError, ValueError) as error:
         raise SystemExit(str(error))
-    print(f"Promoted validated collection metadata {args.candidate}.")
+    print(f"{'Validated' if args.wait_only else 'Promoted'} collection metadata {args.candidate}.")

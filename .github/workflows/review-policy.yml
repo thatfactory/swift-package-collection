@@ -1,9 +1,8 @@
 name: Review policy
 
 on:
-  pull_request:
   push:
-    branches: [main, 'collection-publish/**']
+    branches: ['**']
 
 permissions:
   contents: read
@@ -11,12 +10,14 @@ permissions:
 jobs:
   validate-review-policy:
     name: Validate Codex review policy
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Validate latest Codex review policy
-        uses: thatfactory/agent-guidelines/.github/actions/codex-review-policy@1c957669005eea010131c53f0a4146db2ccf7859
+        uses: thatfactory/agent-guidelines/.github/actions/codex-review-policy@77f5b5f3a6ca6932d7e8405684bf00740d6864c1
         with:
           profile: review-only
 
@@ -27,7 +28,7 @@ jobs:
     name: Review policy
     needs: [validate-review-policy, validate-signing]
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS]
     permissions: {}
     steps:
       - name: Require CI to pass
